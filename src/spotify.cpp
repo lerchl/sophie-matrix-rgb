@@ -31,10 +31,10 @@ void spotifyPollLoop(
         if (!has_auth || !has_creds) {
             std::cout
                 << "Not authorized with a spotify account or spotify api "
-                   "credentials not even set, trying again in 15 seconds..."
+                   "credentials not even set, trying again in 30 seconds..."
                 << std::endl;
             std::unique_lock<std::mutex> lock(app_mutex);
-            app_cv.wait_for(lock, std::chrono::seconds(15),
+            app_cv.wait_for(lock, std::chrono::seconds(30),
                             [&app_running] { return !app_running.load(); });
             continue;
         }
