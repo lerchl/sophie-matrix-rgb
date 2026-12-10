@@ -29,6 +29,8 @@
 #define APP_VERSION "unknown"
 #endif
 
+namespace chrono = std::chrono;
+
 using json = nlohmann::json;
 
 std::condition_variable app_cv;
@@ -68,16 +70,15 @@ static int usage(const char *progname) {
 }
 
 Time nowTime() {
-    auto now = std::chrono::system_clock::now();
+    auto now = chrono::system_clock::now();
 
-    std::chrono::zoned_time zt{std::chrono::current_zone(), now};
+    chrono::zoned_time zt{chrono::current_zone(), now};
     auto local = zt.get_local_time();
 
-    auto since_midnight = local - std::chrono::floor<std::chrono::days>(local);
+    auto since_midnight = local - chrono::floor<chrono::days>(local);
 
-    auto h = std::chrono::duration_cast<std::chrono::hours>(since_midnight);
-    auto m =
-        std::chrono::duration_cast<std::chrono::minutes>(since_midnight - h);
+    auto h = chrono::duration_cast<chrono::hours>(since_midnight);
+    auto m = chrono::duration_cast<chrono::minutes>(since_midnight - h);
 
     return Time{static_cast<int>(h.count()), static_cast<int>(m.count())};
 }
@@ -164,8 +165,11 @@ int main(int argc, char *argv[]) {
     });
 
     bool lastFrameInBlackoutWindow = false;
+    std::optional<chrono::steady_clock::time_point> paused_since;
     std::optional<CurrentlyPlaying> last_currently_playing;
     Image current_album_art;
+    float album_art_angle = 0.0f;
+    auto album_art_last_update = chrono::steady_clock::now();
 
     for (;;) {
         auto current_config = config_manager.get();
@@ -177,26 +181,52 @@ int main(int argc, char *argv[]) {
         if (current_config->blackout_window.isDuringBlackout(nowTime())) {
             if (!lastFrameInBlackoutWindow) {
                 std::cout << std::format("{0:%F_%T} - Entered blackout window.",
-                                         std::chrono::system_clock::now())
+                                         chrono::system_clock::now())
                           << std::endl;
                 lastFrameInBlackoutWindow = true;
             }
 
             offscreen->Fill(bg_color.r, bg_color.g, bg_color.b);
             offscreen = matrix->SwapOnVSync(offscreen);
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            std::this_thread::sleep_for(chrono::seconds(1));
             continue;
         }
 
         if (lastFrameInBlackoutWindow) {
             std::cout << std::format("{0:%F_%T} - Exited blackout window.",
-                                     std::chrono::system_clock::now())
+                                     chrono::system_clock::now())
                       << std::endl;
             lastFrameInBlackoutWindow = false;
         }
 
         auto current_currently_playing =
             currently_playing.load(std::memory_order_acquire);
+
+        const auto is_paused = current_currently_playing->has_value() &&
+                               current_currently_playing->value().is_paused;
+        if (!is_paused) {
+            // nothing playing at all or not paused (anymore)
+            paused_since = std::nullopt;
+        } else {
+            if (!paused_since.has_value()) {
+                std::cout
+                    << std::format(
+                           "{0:%F_%T} - Currently playing has been paused.",
+                           chrono::system_clock::now())
+                    << std::endl;
+
+                paused_since = chrono::steady_clock::now();
+            }
+
+            if (chrono::steady_clock::now() - paused_since.value() >
+                chrono::minutes{5}) {
+                // show black screen
+                offscreen->Fill(bg_color.r, bg_color.g, bg_color.b);
+                offscreen = matrix->SwapOnVSync(offscreen);
+                std::this_thread::sleep_for(chrono::seconds(1));
+                continue;
+            }
+        }
 
         offscreen->Fill(bg_color.r, bg_color.g, bg_color.b);
 
@@ -225,13 +255,11 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        static float album_art_angle = 0.0f;
-        static auto album_art_last_update = std::chrono::steady_clock::now();
         const float rotations_per_second = 0.05f; // tune to taste
 
-        auto now = std::chrono::steady_clock::now();
+        auto now = chrono::steady_clock::now();
         float delta_seconds =
-            std::chrono::duration<float>(now - album_art_last_update).count();
+            chrono::duration<float>(now - album_art_last_update).count();
         album_art_last_update = now;
 
         bool is_playing = current_currently_playing->has_value() &&

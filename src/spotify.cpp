@@ -3,14 +3,26 @@
 #include "error.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <format>
 #include <httplib.h>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+
+namespace chrono = std::chrono;
 
 constexpr auto kSpotifyAccountsHost = "https://accounts.spotify.com";
 constexpr auto kSpotifyApiHost = "https://api.spotify.com";
-constexpr auto kRefreshBuffer = std::chrono::seconds(60);
+constexpr auto kRefreshBuffer = chrono::seconds(60);
+
+static std::string log_ts() {
+    return std::format("{0:%F_%T} - ", chrono::floor<chrono::seconds>(
+                                           chrono::system_clock::now()));
+}
 
 void spotifyPollLoop(
     std::condition_variable &app_cv, std::mutex &app_mutex,
@@ -29,11 +41,12 @@ void spotifyPollLoop(
 
         if (!has_auth || !has_creds) {
             std::cout
+                << log_ts()
                 << "Not authorized with a spotify account or spotify api "
-                   "credentials not even set, trying again in 15 seconds..."
+                   "credentials not even set, trying again in 30 seconds..."
                 << std::endl;
             std::unique_lock<std::mutex> lock(app_mutex);
-            app_cv.wait_for(lock, std::chrono::seconds(15),
+            app_cv.wait_for(lock, chrono::seconds(30),
                             [&app_running] { return !app_running.load(); });
             continue;
         }
@@ -42,8 +55,7 @@ void spotifyPollLoop(
         SpotifyApiCredentials creds = *config->spotify_api_credentials;
 
         bool refresh_ok = true;
-        if (auth.expires_at <=
-            std::chrono::system_clock::now() + kRefreshBuffer) {
+        if (auth.expires_at <= chrono::system_clock::now() + kRefreshBuffer) {
             httplib::Client accounts_client(kSpotifyAccountsHost);
             accounts_client.set_connection_timeout(10);
             accounts_client.set_read_timeout(10);
@@ -61,7 +73,7 @@ void spotifyPollLoop(
                                      "application/x-www-form-urlencoded");
 
             if (!res || res->status != 200) {
-                std::cerr << "Spotify token refresh failed"
+                std::cerr << log_ts() << "Spotify token refresh failed"
                           << (res ? (", status " + std::to_string(res->status))
                                   : "")
                           << std::endl;
@@ -78,11 +90,12 @@ void spotifyPollLoop(
                             tokens.at("refresh_token").get<std::string>();
                     }
                     const int expires_in = tokens.at("expires_in").get<int>();
-                    auth.expires_at = std::chrono::system_clock::now() +
-                                      std::chrono::seconds(expires_in);
+                    auth.expires_at = chrono::system_clock::now() +
+                                      chrono::seconds(expires_in);
                     config_manager.patch(auth); // persist refreshed tokens
                 } catch (const std::exception &e) {
-                    std::cerr << "Failed to parse Spotify refresh response: "
+                    std::cerr << log_ts()
+                              << "Failed to parse Spotify refresh response: "
                               << e.what() << std::endl;
                     refresh_ok = false;
                 }
@@ -93,7 +106,7 @@ void spotifyPollLoop(
             // Likely a revoked/invalid refresh_token — back off rather than
             // retrying every 5s against a broken state.
             std::unique_lock<std::mutex> lock(app_mutex);
-            app_cv.wait_for(lock, std::chrono::seconds(15),
+            app_cv.wait_for(lock, chrono::seconds(15),
                             [&app_running] { return !app_running.load(); });
             continue;
         }
@@ -108,21 +121,26 @@ void spotifyPollLoop(
         auto res = api_client.Get("/v1/me/player/currently-playing", headers);
 
         if (!res) {
-            std::cerr << "Spotify currently-playing request failed: "
+            std::cerr << log_ts()
+                      << "Spotify currently-playing request failed: "
                       << httplib::to_string(res.error()) << std::endl;
             // Keep last published value; try again next cycle.
         } else if (res->status == 204) {
+            std::cout << log_ts()
+                      << "Spotify currently-playing nothing is playing"
+                      << std::endl;
+
             currently_playing.store(
                 std::make_shared<std::optional<CurrentlyPlaying>>(
-                    CurrentlyPlaying{/*is_paused=*/true,
-                                     /*album_cover_url=*/std::nullopt}));
+                    CurrentlyPlaying{true, std::nullopt}));
         } else if (res->status == 401) {
             // Token rejected despite passing our expiry check — e.g. user
             // revoked access on Spotify's side. Let next cycle sort it out.
-            std::cerr << "Spotify currently-playing: unauthorized (401)"
+            std::cerr << log_ts()
+                      << "Spotify currently-playing: unauthorized (401)"
                       << std::endl;
         } else if (res->status != 200) {
-            std::cerr << "Spotify currently-playing failed, status "
+            std::cerr << log_ts() << "Spotify currently-playing failed, status "
                       << res->status << std::endl;
         } else {
             try {
@@ -134,6 +152,18 @@ void spotifyPollLoop(
 
                 if (body.contains("item") && !body.at("item").is_null()) {
                     const auto &item = body.at("item");
+                    const auto item_name = item.at("name").get<std::string>();
+                    std::string artist_names;
+                    for (const auto &a : item.at("artists")) {
+                        if (!artist_names.empty())
+                            artist_names += ", ";
+                        artist_names += a.at("name").get<std::string>();
+                    }
+
+                    std::cout
+                        << log_ts() << "Spotify currently-playing got item "
+                        << item_name << " by " << artist_names << std::endl;
+
                     if (item.contains("album") &&
                         item.at("album").contains("images")) {
                         const auto &images = item.at("album").at("images");
@@ -160,14 +190,15 @@ void spotifyPollLoop(
                 currently_playing.store(
                     std::make_shared<std::optional<CurrentlyPlaying>>(dto));
             } catch (const std::exception &e) {
-                std::cerr << "Failed to parse Spotify currently-playing "
+                std::cerr << log_ts()
+                          << "Failed to parse Spotify currently-playing "
                              "response: "
                           << e.what() << std::endl;
             }
         }
 
         std::unique_lock<std::mutex> lock(app_mutex);
-        app_cv.wait_for(lock, std::chrono::seconds(5),
+        app_cv.wait_for(lock, chrono::seconds(5),
                         [&app_running] { return !app_running.load(); });
     }
 }
